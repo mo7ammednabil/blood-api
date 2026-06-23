@@ -7,7 +7,7 @@ const app = express();
 app.use(express.json());
 
 // ===============================
-// Firebase Admin Init
+// Firebase Init
 // ===============================
 admin.initializeApp({
   credential: admin.credential.cert({
@@ -20,140 +20,136 @@ admin.initializeApp({
 const db = admin.firestore();
 
 // ===============================
-// Health Check
-// ===============================
 app.get("/", (req, res) => {
   res.send("🚀 Blood Bank API Running");
 });
 
-// ===============================
-// 🔔 BLOOD REQUEST LISTENER
-// collection: notification
-// ===============================
-let initBlood = false;
-
-db.collection("notification")
-  .orderBy("createdAt", "desc")
-  .limit(1)
-  .onSnapshot((snapshot) => {
-    if (!initBlood) {
-      initBlood = true;
-      console.log("✅ Blood Notification Listener Started");
-      return;
-    }
-
-    snapshot.docChanges().forEach(async (change) => {
-      if (change.type !== "added") return;
-
-      try {
-        const data = change.doc.data();
-
-        const city = data.location;
-        const bloodType = data.blood_type;
-
-        console.log(`🩸 Request => ${bloodType} in ${city}`);
-
-        const users = await db
-          .collection("Users")
-          .where("city", "==", city)
-          .where("bloodType", "==", bloodType)
-          .where("isAvailableForDonation", "==", true)
-          .get();
-
-        if (users.empty) {
-          console.log("❌ No donors found");
-          return;
-        }
-
-        const tokens = [];
-
-        users.forEach((doc) => {
-          const user = doc.data();
-          if (user.fcmToken) tokens.push(user.fcmToken);
-        });
-
-        if (tokens.length === 0) {
-          console.log("❌ No FCM tokens");
-          return;
-        }
-
-        const response = await admin.messaging().sendEachForMulticast({
-          notification: {
-            title: data.title || "🩸 Blood Request",
-            body: data.message || "",
-          },
-          tokens,
-        });
-
-        console.log("✅ Sent:", response.successCount);
-        console.log("❌ Failed:", response.failureCount);
-      } catch (err) {
-        console.error("🔥 Blood Listener Error:", err);
-      }
-    });
-  });
+console.log("🔥 Server Started");
 
 // ===============================
-// 🔔 DONATION STATUS LISTENER
-// collection: notification_status
+// FLAGS
 // ===============================
-let initStatus = false;
+let initRequests = false;
+let initNotifications = false;
 
-db.collection("notification_status")
-  .orderBy("createdAt", "desc")
-  .limit(1)
-  .onSnapshot((snapshot) => {
-    if (!initStatus) {
-      initStatus = true;
-      console.log("✅ Status Notification Listener Started");
-      return;
-    }
+// ===============================
+// 🧠 Blood Compatibility
+// ===============================
+function isBloodCompatible(donor, patient) {
+  const d = (donor || "").trim().toUpperCase();
+  const p = (patient || "").trim().toUpperCase();
 
-    snapshot.docChanges().forEach(async (change) => {
-      if (change.type !== "added") return;
+  if (!d || !p) return false;
+  if (d === p) return true;
 
-      try {
-        const data = change.doc.data();
+  if (d === "O-") return true;
+  if (d === "O+") return ["O+", "A+", "B+", "AB+"].includes(p);
 
-        const receiverId = data.receiverId;
+  if (d === "A-") return ["A-", "A+", "AB-", "AB+"].includes(p);
+  if (d === "A+") return ["A+", "AB+"].includes(p);
 
-        if (!receiverId) {
-          console.log("❌ receiverId missing");
-          return;
-        }
+  if (d === "B-") return ["B-", "B+", "AB-", "AB+"].includes(p);
+  if (d === "B+") return ["B+", "AB+"].includes(p);
 
-        const userDoc = await db.collection("Users").doc(receiverId).get();
+  if (d === "AB-") return ["AB-", "AB+"].includes(p);
+  if (d === "AB+") return p === "AB+";
 
-        if (!userDoc.exists) {
-          console.log("❌ User not found");
-          return;
-        }
+  return false;
+}
 
+// ===============================
+// 🩸 REQUESTS LISTENER
+// ===============================
+db.collection("requests").onSnapshot((snapshot) => {
+  if (!initRequests) {
+    initRequests = true;
+    console.log("🔥 Requests listener initialized");
+    return;
+  }
+
+  snapshot.docChanges().forEach(async (change) => {
+    if (change.type !== "added") return;
+
+    try {
+      const request = change.doc.data();
+
+      console.log("🩸 New Request:", request);
+
+      const usersSnap = await db.collection("Users")
+        .where("isAvailableForDonation", "==", true)
+        .where("city", "==", request.city)
+        .get();
+
+      for (const userDoc of usersSnap.docs) {
         const user = userDoc.data();
+        if (userDoc.id === request.createdBy) continue;
+        if (!user.fcmToken) continue;
 
-        if (!user.fcmToken) {
-          console.log("❌ No FCM token");
-          return;
-        }
+        if (!isBloodCompatible(user.bloodType, request.bloodType)) continue;
 
-        const response = await admin.messaging().send({
-          token: user.fcmToken,
-          notification: {
-            title: data.title || "Blood Bank",
-            body: data.body || "",
-          },
+        // 💾 Save notification
+        await db.collection("notification").add({
+          userId: userDoc.id,
+          type: "URGENT_REQUEST",
+          title: "🩸 Blood Request",
+          message: `Need ${request.bloodType} blood in ${request.city}`,
+          relatedId: change.doc.id,
+          fcmToken: user.fcmToken,
+          sent: false,
+          isRead: false,
+          createdAt: Date.now(),
         });
 
-        console.log("✅ Status notification sent");
-        console.log(response);
-      } catch (err) {
-        console.error("🔥 Status Listener Error:", err);
+        console.log("✅ Notification created for:", userDoc.id);
       }
-    });
+
+    } catch (error) {
+      console.error("🔥 REQUEST ERROR:", error);
+    }
   });
+});
 
 // ===============================
-// 🚀 START SERVER
+// 📩 NOTIFICATION LISTENER (SEND FCM)
+// ===============================
+db.collection("notification").onSnapshot((snapshot) => {
+  if (!initNotifications) {
+    initNotifications = true;
+    console.log("🔥 Notifications listener initialized");
+    return;
+  }
+
+  snapshot.docChanges().forEach(async (change) => {
+    if (change.type !== "added") return;
+
+    try {
+      const data = change.doc.data();
+
+      // ✅ شرطك الأساسي
+      if (!data.fcmToken || data.sent === true) return;
+
+      // 📤 Send FCM
+      await admin.messaging().send({
+        token: data.fcmToken,
+        notification: {
+          title: data.title || "Blood Bank",
+          body: data.message || "",
+        },
+      });
+
+      // ✅ mark as sent
+      await change.doc.ref.update({
+        sent: true,
+      });
+
+      console.log("📤 FCM sent to:", data.userId || "unknown");
+
+    } catch (error) {
+      console.error("🔥 FCM ERROR:", error);
+    }
+  });
+});
+
 // ===============================
 const PORT = process.env.PORT || 3000;
 
